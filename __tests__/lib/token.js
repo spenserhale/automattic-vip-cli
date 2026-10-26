@@ -14,7 +14,8 @@ jest.mock( '../../src/lib/keychain', () => {
 
 jest.resetModules();
 const { getKeychain } = require( '../../src/lib/keychain' );
-const { default: Token, SERVICE } = require( '../../src/lib/token' );
+const { default: Token, KeychainError, SERVICE } = require( '../../src/lib/token' );
+const { default: UserError } = require( '../../src/lib/user-error' );
 
 function tokenWithClaims( claims ) {
 	return `eyJhbGciOiJub25lIn0.${ Buffer.from( JSON.stringify( claims ) ).toString(
@@ -228,5 +229,99 @@ describe( 'environment PAT resolution', () => {
 		expect( token.valid() ).toBe( true );
 		expect( token.id ).toBe( Number.MAX_SAFE_INTEGER );
 		expect( keychainSpy ).not.toHaveBeenCalled();
+	} );
+} );
+
+// Over SSH on macOS the login keychain is locked for the session, and keytar
+// rejects every access to the stored credential with a bare native error.
+describe( 'keychain failures', () => {
+	const original = process.env.VIP_CLI_TOKEN;
+	const nativeError = new Error( 'An unknown error occurred.' );
+	let keychainSpy;
+	let keychainDouble;
+
+	beforeEach( () => {
+		delete process.env.VIP_CLI_TOKEN;
+		keychainDouble = {
+			getPassword: jest.fn().mockRejectedValue( nativeError ),
+			setPassword: jest.fn().mockRejectedValue( nativeError ),
+			deletePassword: jest.fn().mockRejectedValue( nativeError ),
+		};
+		keychainSpy = jest
+			.spyOn( require( '../../src/lib/keychain' ), 'getKeychain' )
+			.mockResolvedValue( keychainDouble );
+	} );
+
+	afterEach( () => {
+		keychainSpy.mockRestore();
+		if ( original === undefined ) {
+			delete process.env.VIP_CLI_TOKEN;
+		} else {
+			process.env.VIP_CLI_TOKEN = original;
+		}
+	} );
+
+	it.each( [
+		[ 'reading', () => Token.get(), 'Unable to read VIP-CLI credentials from the system keychain' ],
+		[
+			'saving',
+			() => Token.set( 'raw' ),
+			'Unable to save VIP-CLI credentials to the system keychain',
+		],
+		[
+			'removing',
+			() => Token.purge(),
+			'Unable to remove VIP-CLI credentials from the system keychain',
+		],
+	] )( 'explains a keychain failure when %s the stored token', async ( _label, action, prefix ) => {
+		const error = await action().catch( err => err );
+
+		expect( error ).toBeInstanceOf( KeychainError );
+		expect( error ).toBeInstanceOf( UserError );
+		expect( error.cause ).toBe( nativeError );
+		expect( error.message ).toContain( `${ prefix }: An unknown error occurred. ` );
+		expect( error.message ).toContain( 'SSH' );
+	} );
+
+	it( 'suggests VIP_CLI_TOKEN when the stored token cannot be read or saved', async () => {
+		await expect( Token.get() ).rejects.toThrow( /set VIP_CLI_TOKEN/ );
+		await expect( Token.set( 'raw' ) ).rejects.toThrow( /set VIP_CLI_TOKEN/ );
+	} );
+
+	it( 'does not suggest VIP_CLI_TOKEN when the stored token cannot be removed', async () => {
+		await expect( Token.purge() ).rejects.toThrow( /unlock the keychain\.$/ );
+		await expect( Token.purge() ).rejects.not.toThrow( /VIP_CLI_TOKEN/ );
+	} );
+
+	it.each( [
+		[ 'has no full stop', 'exit status 36', 'exit status 36.' ],
+		[ 'ends in a line break', 'Access is denied.\r\n', 'Access is denied.' ],
+	] )( 'punctuates a native message that %s', async ( _label, native, reason ) => {
+		keychainDouble.getPassword.mockRejectedValueOnce( new Error( native ) );
+
+		await expect( Token.get() ).rejects.toThrow( `keychain: ${ reason } If` );
+	} );
+
+	it( 'does not blame the keychain for a failure of the credential file', async () => {
+		const { Insecure } = require( '../../src/lib/keychain/insecure' );
+		const fileError = new Error( 'EACCES: permission denied' );
+		const fileStore = Object.create( Insecure.prototype );
+		Object.assign( fileStore, keychainDouble );
+		keychainDouble.getPassword.mockRejectedValue( fileError );
+		fileStore.deletePassword = jest.fn().mockRejectedValue( fileError );
+		fileStore.setPassword = jest.fn().mockRejectedValue( fileError );
+		keychainSpy.mockResolvedValue( fileStore );
+
+		await expect( Token.get() ).rejects.toBe( fileError );
+		await expect( Token.set( 'raw' ) ).rejects.toBe( fileError );
+		await expect( Token.purge() ).rejects.toBe( fileError );
+	} );
+
+	it( 'does not touch the keychain for an environment PAT', async () => {
+		process.env.VIP_CLI_TOKEN =
+			'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwiaWQiOjcsImlhdCI6MTUxNjIzOTAyMn0.RTJMXHhhiaCxQberZ5Pre7SBU3Ci8EvCyaOXoqG3pNA';
+
+		await expect( Token.get() ).resolves.toBeInstanceOf( Token );
+		expect( keychainDouble.getPassword ).not.toHaveBeenCalled();
 	} );
 } );

@@ -3,6 +3,10 @@ import { createHash, randomUUID } from 'node:crypto';
 
 import { API_HOST, PRODUCTION_API_HOST } from './api/constants';
 import { getKeychain } from './keychain';
+import { Insecure } from './keychain/insecure';
+import UserError from './user-error';
+
+import type { Keychain } from './keychain/keychain';
 
 interface Payload {
 	id?: unknown;
@@ -27,6 +31,52 @@ export interface ResolvedToken {
 }
 
 export class EnvTokenError extends Error {}
+
+type KeychainOperation = 'read' | 'save' | 'remove';
+
+const keychainFailures: Record< KeychainOperation, string > = {
+	read: 'read VIP-CLI credentials from',
+	save: 'save VIP-CLI credentials to',
+	remove: 'remove VIP-CLI credentials from',
+};
+
+/**
+ * The OS keychain refused an operation on the stored credential. On macOS this
+ * happens over SSH, where the login keychain is locked for the session and
+ * cannot show an authorization prompt, and keytar rejects with a bare
+ * "An unknown error occurred.".
+ */
+export class KeychainError extends UserError {
+	constructor( operation: KeychainOperation, cause: unknown ) {
+		const reason = ( cause instanceof Error ? cause.message : String( cause ) ).trim();
+		const detail = /[.!?]$/.test( reason ) ? reason : `${ reason }.`;
+		const remedy =
+			operation === 'remove'
+				? 'Run VIP-CLI from a local graphical session, or unlock the keychain.'
+				: `Run VIP-CLI from a local graphical session, unlock the keychain, or set ${ ENV_TOKEN_NAME } to a Personal Access Token from ${ TOKEN_URL }.`;
+		super(
+			`Unable to ${ keychainFailures[ operation ] } the system keychain: ${ detail } ` +
+				'If you are connected over SSH or another non-graphical session, the keychain may be locked or unable to show an authorization prompt. ' +
+				remedy,
+			{ cause }
+		);
+		this.name = 'KeychainError';
+	}
+}
+
+async function withKeychain< T >(
+	operation: KeychainOperation,
+	action: ( keychain: Keychain ) => Promise< T >
+): Promise< T > {
+	const keychain = await getKeychain();
+	try {
+		return await action( keychain );
+	} catch ( err ) {
+		// Without a system keychain the credentials are in a file, whose errors
+		// name the real problem.
+		throw keychain instanceof Insecure ? err : new KeychainError( operation, err );
+	}
+}
 
 const environmentUUIDs = new Map< string, string >();
 export default class Token {
@@ -135,8 +185,7 @@ export default class Token {
 
 	public static async set( token: string ): Promise< boolean > {
 		const service = Token.getServiceName();
-		const keychain = await getKeychain();
-		return keychain.setPassword( service, token );
+		return withKeychain( 'save', keychain => keychain.setPassword( service, token ) );
 	}
 
 	public static isEnvironmentSet(): boolean {
@@ -163,8 +212,7 @@ export default class Token {
 		}
 
 		const service = Token.getServiceName();
-		const keychain = await getKeychain();
-		const raw = await keychain.getPassword( service );
+		const raw = await withKeychain( 'read', keychain => keychain.getPassword( service ) );
 		return { token: new Token( raw ?? '' ), source: 'stored' };
 	}
 
@@ -174,8 +222,7 @@ export default class Token {
 
 	public static async purge(): Promise< boolean > {
 		const service = Token.getServiceName();
-		const keychain = await getKeychain();
-		return keychain.deletePassword( service );
+		return withKeychain( 'remove', keychain => keychain.deletePassword( service ) );
 	}
 
 	public static getServiceName( modifier: string = '' ): string {
